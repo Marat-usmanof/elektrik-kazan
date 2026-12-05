@@ -1,13 +1,24 @@
-// Обновлённый калькулятор и галерея для сайта «Электрик Казань»
+// Калькулятор «Электрик Казань» с загрузкой прайса из Supabase
+// Если Supabase временно недоступен, используется резервный prices.js.
+
 const quantities = Object.create(null);
 const phone = "79520383777";
 const displayPhone = "+7 (952) 038-37-77";
 
+// ВАЖНО: публичный publishable key предназначен для браузера.
+// Не заменяйте его на service_role или secret key.
+const SUPABASE_URL = "https://farjnjwfsepecutrxsej.supabase.co";
+const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_73mKvEdUTIIJMo5A70V1FA_h_CWx_HD";
+
+// prices.js остаётся резервной копией. В нём объявлен const PRICE_DATA.
+let activePriceData = PRICE_DATA;
+
 function priceFor(item) {
-  // Согласованные значения: минимальный заказ 2 000 ₽, проектирование от 170 ₽/м².
+  // Минимальный заказ — не ниже согласованных 2 000 ₽.
   if (/Минимальный заказ/i.test(item[0])) return 2000;
   return item[2];
 }
+
 function parsePrice(value) {
   if (typeof value === "number") return { value, from: false };
   const text = String(value).trim();
@@ -16,40 +27,118 @@ function parsePrice(value) {
   if (!match) return null;
   return { value: Number(match[0].replace(",", ".")), from: /от|–|-/i.test(text) };
 }
+
 function money(value) {
   return Number(value || 0).toLocaleString("ru-RU") + "\u00A0₽";
 }
+
 function safe(value) {
-  return String(value).replace(/[&<>"']/g, ch => ({
+  return String(value ?? "").replace(/[&<>"']/g, ch => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
   }[ch]));
 }
+
+// Преобразуем строки из Supabase в прежний формат калькулятора:
+// [{ title: "...", items: [[name, unit, price], ...] }]
+function convertSupabasePrice(categories, rows) {
+  return categories.map(category => {
+    const categoryItems = rows
+      .filter(item => item.category_id === category.id)
+      .sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0))
+      .map(item => {
+        let displayPrice;
+        switch (item.price_type) {
+          case "from":
+            displayPrice = item.price == null ? "по месту" : "от " + item.price;
+            break;
+          case "percent":
+            displayPrice = item.price_note || (item.price == null ? "%" : item.price + "% от стоимости");
+            break;
+          case "on_request":
+            displayPrice = item.price_note || "по месту";
+            break;
+          case "not_calculated":
+            displayPrice = item.price_note || "—";
+            break;
+          default:
+            displayPrice = item.price == null ? (item.price_note || "по месту") : Number(item.price);
+        }
+        return [item.name, item.unit || "шт.", displayPrice];
+      });
+    return { title: category.title, items: categoryItems };
+  }).filter(group => group.items.length > 0);
+}
+
+async function loadPriceFromSupabase() {
+  const headers = {
+    "apikey": SUPABASE_PUBLISHABLE_KEY,
+    "Authorization": "Bearer " + SUPABASE_PUBLISHABLE_KEY
+  };
+  const categoryUrl = SUPABASE_URL +
+    "/rest/v1/price_categories?select=id,title,sort_order&active=eq.true&order=sort_order.asc";
+  const itemsUrl = SUPABASE_URL +
+    "/rest/v1/price_items?select=category_id,name,unit,price,price_type,price_note,sort_order&active=eq.true&order=sort_order.asc";
+
+  const responses = await Promise.all([
+    fetch(categoryUrl, { headers, cache: "no-store" }),
+    fetch(itemsUrl, { headers, cache: "no-store" })
+  ]);
+
+  for (const response of responses) {
+    if (!response.ok) {
+      const details = await response.text().catch(() => "");
+      throw new Error("Supabase вернул ошибку " + response.status + ": " + details);
+    }
+  }
+
+  const categories = await responses[0].json();
+  const items = await responses[1].json();
+
+  if (!Array.isArray(categories) || !Array.isArray(items) || !categories.length) {
+    throw new Error("Supabase вернул пустой или некорректный прайс.");
+  }
+
+  const converted = convertSupabasePrice(categories, items);
+  if (!converted.length) throw new Error("В базе пока нет активных позиций прайса.");
+
+  activePriceData = converted;
+  console.info("Прайс загружен из Supabase:", categories.length, "категорий,", items.length, "позиций.");
+}
+
 function render(query = "") {
   const q = query.toLocaleLowerCase("ru").trim();
   const root = document.getElementById("priceTables");
+  if (!root) return;
+
   let html = "";
-  PRICE_DATA.forEach((group, gi) => {
+  activePriceData.forEach((group, gi) => {
     const items = group.items.map((item, ii) => ({ item, ii }))
       .filter(({ item }) => !q ||
         item[0].toLocaleLowerCase("ru").includes(q) ||
         group.title.toLocaleLowerCase("ru").includes(q));
+
     if (!items.length) return;
+
     html += `<section class="price-group" data-gi="${gi}">
       <h3 tabindex="0" role="button" aria-expanded="${q ? "true" : "false"}">${safe(group.title)} <span class="price-group-count">${items.length} поз.</span></h3>
       <div class="price-table-scroll" ${q ? "" : "hidden"}>
         <table><thead><tr><th>Работа</th><th>Ед. изм.</th><th>Цена</th><th>Кол-во</th></tr></thead><tbody>`;
+
     items.forEach(({ item, ii }) => {
       const key = gi + "-" + ii;
-      const parsed = parsePrice(priceFor(item));
+      const itemPrice = priceFor(item);
+      const parsed = parsePrice(itemPrice);
       const qty = quantities[key] || "";
-      const price = typeof priceFor(item) === "number" ? money(priceFor(item)) : safe(priceFor(item));
+      const price = typeof itemPrice === "number" ? money(itemPrice) : safe(itemPrice);
       const input = parsed
         ? `<input class="qty-input" type="number" min="0" max="9999" step="1" inputmode="numeric" data-key="${key}" value="${qty}" placeholder="0" aria-label="Количество для ${safe(item[0])}">`
         : `<span class="not-calculated">по запросу</span>`;
       html += `<tr><td>${safe(item[0])}</td><td>${safe(item[1])}</td><td class="price">${price}</td><td>${input}</td></tr>`;
     });
+
     html += "</tbody></table></div></section>";
   });
+
   root.innerHTML = html || "<p class='empty-result'>Ничего не найдено. Попробуйте изменить запрос.</p>";
 
   root.querySelectorAll(".price-group h3").forEach(heading => {
@@ -68,21 +157,25 @@ function render(query = "") {
       }
     });
   });
+
   root.querySelectorAll(".qty-input").forEach(input => input.addEventListener("input", () => {
     const value = Math.max(0, Math.min(9999, parseInt(input.value, 10) || 0));
     if (value) quantities[input.dataset.key] = value;
     else delete quantities[input.dataset.key];
     updateCalc();
   }));
+
   updateCalc();
 }
+
 function selectedItems() {
   return Object.entries(quantities).map(([key, qty]) => {
     const [gi, ii] = key.split("-").map(Number);
-    const item = PRICE_DATA[gi]?.items[ii];
+    const item = activePriceData[gi]?.items[ii];
     return item ? { item, qty, parsed: parsePrice(priceFor(item)) } : null;
   }).filter(Boolean);
 }
+
 function totals() {
   const rows = selectedItems();
   let sum = 0, count = 0, hasFrom = false, unpriced = 0;
@@ -95,6 +188,7 @@ function totals() {
   });
   return { rows, sum, count, hasFrom, unpriced };
 }
+
 function buildQuote() {
   const t = totals();
   const lines = ["Здравствуйте! Прошу рассчитать стоимость электромонтажных работ:", ""];
@@ -110,6 +204,7 @@ function buildQuote() {
   lines.push("Минимальный заказ: 2 000 ₽", "", `Марат Усманов · ${displayPhone}`);
   return lines.join("\n");
 }
+
 function updateCalc() {
   const t = totals();
   const count = document.getElementById("calcCount");
@@ -120,6 +215,7 @@ function updateCalc() {
   document.querySelectorAll(".price-group").forEach(group =>
     group.classList.toggle("has-qty", used.has(group.dataset.gi)));
 }
+
 function makePrintSheet() {
   let sheet = document.getElementById("printSheet");
   if (!sheet) {
@@ -134,6 +230,7 @@ function makePrintSheet() {
   }
   return sheet;
 }
+
 function printQuote() {
   const t = totals();
   if (!t.count) { alert("Сначала добавьте работы в расчёт."); return; }
@@ -151,20 +248,21 @@ function printQuote() {
   window.print();
 }
 
-/* ===== PDF-смета: создаётся прямо в браузере и отправляется через «Поделиться» ===== */
-// Адрес общего счётчика (Google Apps Script, файл counter.gs). Вставьте сюда ссылку вида
-// https://script.google.com/macros/s/.../exec . Пока пусто — номер хранится только в этом браузере.
+/* ===== PDF-смета: создаётся прямо в браузере ===== */
 const SMETA_COUNTER_URL = "";
 const SMETA_KEY = "smetaNumber", SMETA_START = 125;
+
 function nextSmetaNumber() {
   try {
     const n = parseInt(localStorage.getItem(SMETA_KEY), 10);
     return n >= SMETA_START ? n : SMETA_START;
   } catch { return SMETA_START; }
 }
+
 function saveSmetaNumber(used) {
   try { localStorage.setItem(SMETA_KEY, String(used + 1)); } catch {}
 }
+
 async function reserveSmetaNumber() {
   if (SMETA_COUNTER_URL) {
     try {
@@ -174,22 +272,29 @@ async function reserveSmetaNumber() {
       clearTimeout(timer);
       const data = await res.json();
       if (Number.isInteger(data.number)) return data.number;
-    } catch (err) { console.warn("Счётчик недоступен, номер взят из браузера", err); }
+    } catch (err) {
+      console.warn("Счётчик недоступен, номер взят из браузера", err);
+    }
   }
-  const n = nextSmetaNumber();          // запасной вариант: счётчик в браузере
+  const n = nextSmetaNumber();
   saveSmetaNumber(n);
   return n;
 }
+
 function downloadBlob(blob, name) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
-  a.href = url; a.download = name;
-  document.body.appendChild(a); a.click(); a.remove();
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
+
 function pdfPages(number) {
   const t = totals();
-  const W = 1240, H = 1754, M = 90;               // A4, ~150 dpi
+  const W = 1240, H = 1754, M = 90;
   const FONT = '"Segoe UI", Roboto, Arial, sans-serif';
   const X = { qty: 630, price: 950, sum: W - M, nameW: 500 };
   const pages = [];
@@ -200,34 +305,49 @@ function pdfPages(number) {
     let line = "";
     words.forEach(word => {
       const test = line ? line + " " + word : word;
-      if (ctx.measureText(test).width > maxW && line) { lines.push(line); line = word; }
-      else line = test;
+      if (ctx.measureText(test).width > maxW && line) {
+        lines.push(line);
+        line = word;
+      } else line = test;
     });
     if (line) lines.push(line);
     return lines;
   }
+
   function head() {
     ctx.fillStyle = "#87939d";
     ctx.font = "bold 20px " + FONT;
-    ctx.textAlign = "left";  ctx.fillText("РАБОТА", M, y);
-    ctx.fillText("КОЛ-ВО", X.qty, y);
-    ctx.textAlign = "right"; ctx.fillText("ЦЕНА", X.price, y); ctx.fillText("СУММА", X.sum, y);
     ctx.textAlign = "left";
-    ctx.fillStyle = "#c9d1d8"; ctx.fillRect(M, y + 14, W - 2 * M, 2);
+    ctx.fillText("РАБОТА", M, y);
+    ctx.fillText("КОЛ-ВО", X.qty, y);
+    ctx.textAlign = "right";
+    ctx.fillText("ЦЕНА", X.price, y);
+    ctx.fillText("СУММА", X.sum, y);
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#c9d1d8";
+    ctx.fillRect(M, y + 14, W - 2 * M, 2);
     y += 48;
   }
+
   function newPage(first) {
     canvas = document.createElement("canvas");
-    canvas.width = W; canvas.height = H;
+    canvas.width = W;
+    canvas.height = H;
     ctx = canvas.getContext("2d");
-    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, W, H);
     y = M + 30;
     if (first) {
-      ctx.fillStyle = "#172633"; ctx.font = "bold 46px " + FONT;
-      ctx.fillText("Предварительная смета № " + number, M, y); y += 44;
-      ctx.fillStyle = "#4f5d68"; ctx.font = "26px " + FONT;
-      ctx.fillText("Электромонтажные работы · Марат Усманов · " + displayPhone, M, y); y += 36;
-      ctx.fillText("Дата: " + new Date().toLocaleDateString("ru-RU"), M, y); y += 56;
+      ctx.fillStyle = "#172633";
+      ctx.font = "bold 46px " + FONT;
+      ctx.fillText("Предварительная смета № " + number, M, y);
+      y += 44;
+      ctx.fillStyle = "#4f5d68";
+      ctx.font = "26px " + FONT;
+      ctx.fillText("Электромонтажные работы · Марат Усманов · " + displayPhone, M, y);
+      y += 36;
+      ctx.fillText("Дата: " + new Date().toLocaleDateString("ru-RU"), M, y);
+      y += 56;
     }
     head();
     pages.push(canvas);
@@ -248,20 +368,32 @@ function pdfPages(number) {
     ctx.font = "bold 24px " + FONT;
     ctx.fillText(parsed ? (parsed.from ? "от " : "") + money(parsed.value * qty) : "уточняется", X.sum, y);
     ctx.textAlign = "left";
-    ctx.fillStyle = "#edf0f2"; ctx.fillRect(M, y + rowH - 26, W - 2 * M, 2);
+    ctx.fillStyle = "#edf0f2";
+    ctx.fillRect(M, y + rowH - 26, W - 2 * M, 2);
     y += rowH;
   });
 
   if (y > H - M - 200) newPage(false);
   y += 30;
-  ctx.fillStyle = "#172633"; ctx.font = "bold 36px " + FONT;
-  ctx.fillText("Предварительный итог: " + (t.hasFrom ? "от " : "") + money(t.sum), M, y); y += 44;
-  ctx.font = "24px " + FONT; ctx.fillStyle = "#4f5d68";
-  if (t.unpriced) { ctx.fillText("Часть работ рассчитывается отдельно.", M, y); y += 34; }
-  ctx.fillText("Минимальный заказ: 2 000 ₽", M, y); y += 44;
-  ctx.font = "22px " + FONT; ctx.fillStyle = "#788590";
+  ctx.fillStyle = "#172633";
+  ctx.font = "bold 36px " + FONT;
+  ctx.fillText("Предварительный итог: " + (t.hasFrom ? "от " : "") + money(t.sum), M, y);
+  y += 44;
+  ctx.font = "24px " + FONT;
+  ctx.fillStyle = "#4f5d68";
+  if (t.unpriced) {
+    ctx.fillText("Часть работ рассчитывается отдельно.", M, y);
+    y += 34;
+  }
+  ctx.fillText("Минимальный заказ: 2 000 ₽", M, y);
+  y += 44;
+  ctx.font = "22px " + FONT;
+  ctx.fillStyle = "#788590";
   wrap("Расчёт предварительный. Точная стоимость согласуется после уточнения условий объекта.", W - 2 * M)
-    .forEach(ln => { ctx.fillText(ln, M, y); y += 30; });
+    .forEach(ln => {
+      ctx.fillText(ln, M, y);
+      y += 30;
+    });
 
   return pages.map(c => {
     const bin = atob(c.toDataURL("image/jpeg", 0.92).split(",")[1]);
@@ -270,11 +402,19 @@ function pdfPages(number) {
     return { jpg: bytes, w: c.width, h: c.height };
   });
 }
+
 function buildPdf(pages) {
   const enc = new TextEncoder(), chunks = [], offsets = [];
   let len = 0;
-  const push = d => { const u = typeof d === "string" ? enc.encode(d) : d; chunks.push(u); len += u.length; };
-  const obj = (id, body) => { offsets[id] = len; push(`${id} 0 obj\n${body}\nendobj\n`); };
+  const push = d => {
+    const u = typeof d === "string" ? enc.encode(d) : d;
+    chunks.push(u);
+    len += u.length;
+  };
+  const obj = (id, body) => {
+    offsets[id] = len;
+    push(`${id} 0 obj\n${body}\nendobj\n`);
+  };
   const n = pages.length;
   push("%PDF-1.4\n");
   obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
@@ -291,32 +431,52 @@ function buildPdf(pages) {
   });
   const total = 3 * n + 3, xrefPos = len;
   let x = `xref\n0 ${total}\n0000000000 65535 f \n`;
-  for (let id = 1; id < total; id++) x += String(offsets[id]).padStart(10, "0") + " 00000 n \n";
+  for (let id = 1; id < total; id++) {
+    x += String(offsets[id]).padStart(10, "0") + " 00000 n \n";
+  }
   push(x + `trailer\n<< /Size ${total} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF`);
   return new Blob(chunks, { type: "application/pdf" });
 }
+
 async function sharePdf() {
-  if (!totals().count) { alert("Сначала выберите работы."); return; }
+  if (!totals().count) {
+    alert("Сначала выберите работы.");
+    return;
+  }
   const btn = document.getElementById("calcPdf");
   const label = btn ? btn.textContent : "";
-  if (btn) { btn.disabled = true; btn.textContent = "…"; }
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "…";
+  }
   let blob = null, file = null;
   try {
     const number = await reserveSmetaNumber();
     blob = buildPdf(pdfPages(number));
     file = new File([blob], `smeta-${number}.pdf`, { type: "application/pdf" });
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      await navigator.share({ files: [file], title: "Смета № " + number, text: "Предварительная смета № " + number + " на электромонтажные работы" });
+      await navigator.share({
+        files: [file],
+        title: "Смета № " + number,
+        text: "Предварительная смета № " + number + " на электромонтажные работы"
+      });
     } else {
       downloadBlob(blob, file.name);
     }
   } catch (err) {
-    if (err && err.name === "NotAllowedError" && blob) downloadBlob(blob, file.name);   // браузер не дал открыть «Поделиться»
-    else if (!err || err.name !== "AbortError") { alert("Не удалось создать PDF."); console.error(err); }
+    if (err && err.name === "NotAllowedError" && blob) downloadBlob(blob, file.name);
+    else if (!err || err.name !== "AbortError") {
+      alert("Не удалось создать PDF.");
+      console.error(err);
+    }
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = label; }
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = label;
+    }
   }
 }
+
 function initCalculator() {
   const search = document.getElementById("priceSearch");
   if (search) search.addEventListener("input", event => render(event.target.value));
@@ -326,10 +486,14 @@ function initCalculator() {
     mailButton.textContent = "💬 WhatsApp";
     mailButton.title = "Отправить расчёт в WhatsApp";
     mailButton.addEventListener("click", () => {
-      if (!totals().count) { alert("Сначала выберите работы."); return; }
+      if (!totals().count) {
+        alert("Сначала выберите работы.");
+        return;
+      }
       window.open(`https://wa.me/${phone}?text=${encodeURIComponent(buildQuote())}`, "_blank", "noopener");
     });
   }
+
   const controls = document.querySelector(".calc-btns");
   if (controls && !document.getElementById("calcPrint")) {
     const print = document.createElement("button");
@@ -343,14 +507,17 @@ function initCalculator() {
   } else {
     document.getElementById("calcPrint")?.addEventListener("click", printQuote);
   }
+
   document.getElementById("calcPdf")?.addEventListener("click", sharePdf);
   document.getElementById("calcReset")?.addEventListener("click", () => {
     Object.keys(quantities).forEach(key => delete quantities[key]);
     document.querySelectorAll(".qty-input").forEach(input => input.value = "");
     updateCalc();
   });
+
   render();
 }
+
 function initGallery() {
   const figures = [...document.querySelectorAll(".gallery-grid figure")];
   const box = document.getElementById("lightbox");
@@ -358,25 +525,31 @@ function initGallery() {
   const image = document.getElementById("lbImg");
   const counter = document.getElementById("lbCount");
   let current = 0;
+
   function show(index) {
     current = (index + figures.length) % figures.length;
     image.classList.toggle("rot", figures[current].classList.contains("rot"));
     image.src = figures[current].dataset.full;
     counter.textContent = `${current + 1} / ${figures.length}`;
   }
+
   function close() {
     box.classList.remove("open");
     document.body.style.overflow = "";
   }
+
   figures.forEach((figure, index) => figure.addEventListener("click", () => {
     show(index);
     box.classList.add("open");
     document.body.style.overflow = "hidden";
   }));
+
   document.getElementById("lbClose")?.addEventListener("click", close);
   document.getElementById("lbPrev")?.addEventListener("click", () => show(current - 1));
   document.getElementById("lbNext")?.addEventListener("click", () => show(current + 1));
-  box.addEventListener("click", event => { if (event.target === box) close(); });
+  box.addEventListener("click", event => {
+    if (event.target === box) close();
+  });
   document.addEventListener("keydown", event => {
     if (!box.classList.contains("open")) return;
     if (event.key === "Escape") close();
@@ -384,6 +557,7 @@ function initGallery() {
     if (event.key === "ArrowRight") show(current + 1);
   });
 }
+
 function initMenu() {
   const menu = document.getElementById("menu");
   if (!menu) return;
@@ -393,8 +567,19 @@ function initMenu() {
     if (menu.open && !menu.contains(event.target)) menu.removeAttribute("open");
   });
 }
-document.addEventListener("DOMContentLoaded", () => {
+
+document.addEventListener("DOMContentLoaded", async () => {
+  // Сначала показываем резервный прайс, чтобы калькулятор не пустовал.
   initCalculator();
   initGallery();
   initMenu();
+
+  // Затем пробуем получить свежие данные из общей базы.
+  try {
+    await loadPriceFromSupabase();
+    const search = document.getElementById("priceSearch");
+    render(search ? search.value : "");
+  } catch (error) {
+    console.warn("Не удалось загрузить прайс из Supabase. Используется prices.js.", error);
+  }
 });
